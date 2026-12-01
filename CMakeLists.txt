@@ -97,6 +97,7 @@ add_library(keel_core STATIC
     src/wal.cpp
     src/sstable/sstable.cpp
     src/sstable/sparse_index.cpp
+    src/sstable/level.cpp
 )
 
 target_include_directories(keel_core

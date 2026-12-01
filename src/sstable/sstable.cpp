@@ -1,11 +1,13 @@
 #include "sstable/sstable.hpp"
 
 #include "constants.hpp"
+#include "cursor.hpp"
 #include "sstable/sparse_index.hpp"
 #include "types.hpp"
 #include "util.hpp"
 
 #include <cassert>
+#include <cstdint>
 #include <cstring>
 #include <cstdio>
 #include <exception>
@@ -56,56 +58,47 @@ uint64_t align(uint64_t x, uint64_t boundary) {
     return x + (boundary - (x % boundary));
 }
 
-std::optional<Value> SSTable::linearSearchKey(Key key, off64_t start_offset,
-                                              size_t max_keys) { // NOLINT
+uint32_t align(uint32_t x, uint32_t boundary) {
+    return x + (boundary - (x % boundary));
+}
+
+std::optional<std::pair<uint64_t, KVPair>> SSTable::linearSearchKey(Key key, off64_t start_offset,
+                                              size_t max_keys, bool exact) { // NOLINT
+    // if !exact, returns the first key >= 'key'
+    // else returns only exact match
     uint64_t offset = static_cast<uint64_t>(start_offset);
+    uint64_t keyOffset = offset;
     bool eof = false;
     std::vector<uint8_t> keyBuf;
     uint8_t *valBuf = NULL;
-    std::optional<Value> result;
+    std::optional<std::pair<uint64_t, KVPair>> result;
     int attempts = 0;
     bool done = false;
     size_t keys;
     for (keys = 0; !done && keys < max_keys; keys++, attempts++) {
+        keyOffset = offset;
         uint32_t keyLen = 0;
-        printf("DEBUG: reading key length at offset %lu\n", offset);
         eof = readAtOffset(fd, reinterpret_cast<uint8_t *>(&keyLen), 4, offset);
-        printf("DEBUG: found key length %u\n", keyLen);
         offset += 4;
         if (eof) {
-            printf("Reached EOF, no more keys to search\n");
             done = true;
             break;
         }
         if (keyLen == 0) {
             offset -= 4;
-            printf("DEBUG: reached page boundary \n");
-            printf("DEBUG: current page: %lu\n", (offset & SSTABLE_PAGE_BITS));
-            printf("DEBUG: nextt page: %lu\n", (offset & SSTABLE_PAGE_BITS) + SSTABLE_PAGE_SIZE);
             offset = (offset & SSTABLE_PAGE_BITS) + SSTABLE_PAGE_SIZE;
-            printf(
-                "DEBUG: reached page boundary, reading keyLen at offset %lu\n",
-                offset);
             eof = readAtOffset(fd, reinterpret_cast<uint8_t *>(&keyLen), 4,
                                offset);
-            printf("DEBUG: key length %u\n", keyLen);
             offset += 4;
             if (eof) {
-                printf(
-                    "Reached EOF at page boundary, no more keys to search\n");
                 done = true;
                 break;
             }
         }
         keyBuf.resize(keyLen);
-        printf("DEBUG: Reading key at offset %lu\n", offset);
         eof = readAtOffset(fd, keyBuf.data(), keyLen, offset);
         offset += keyLen;
         if (eof) {
-            printf("ERROR: unexpected EOF while trying to read key of "
-                   "length %u "
-                   "at offset %lu\n",
-                   keyLen, offset - keyLen);
             throw std::runtime_error(
                 "unexpected EOF while trying to read key value");
         }
@@ -113,11 +106,8 @@ std::optional<Value> SSTable::linearSearchKey(Key key, off64_t start_offset,
 
         Key read_key(keyBuf.data(), keyLen);
         int cmp_result = compare_keys(read_key, key);
-        printf("DEBUGT: compare result: %d\n", cmp_result);
         uint32_t valLen = 0;
-        printf("DEBUG: reading value length at offset %lu\n", offset);
         eof = readAtOffset(fd, reinterpret_cast<uint8_t *>(&valLen), 4, offset);
-        printf("DEBUG: Read value length %u\n", valLen);
         offset += 4;
         if (eof) {
             printf("ERROR: unexpected EOF while trying to valLen at "
@@ -127,21 +117,15 @@ std::optional<Value> SSTable::linearSearchKey(Key key, off64_t start_offset,
                 "unexpected EOF while attempting to read value length");
         }
         if (valLen == 0) {
-            printf("WARN: value length zero at offset %lu\n", offset - 4);
         }
-        if (cmp_result == 0) {
-            printf("Linear search done with %d offsets attempted, "
-                   "result is "
-                   "at offset %lu\n",
-                   attempts, offset - 4);
+        if (cmp_result == 0 || (cmp_result > 0 && !exact)) {
             done = true;
             if (valLen == 0) {
-                printf("WARN: valLen is 0\n");
-                result = Value(true, std::span<uint8_t>());
+                uint8_t* resultBuf = new uint8_t[read_key.size()]();
+                memcpy(resultBuf, read_key.data(), read_key.size());
+                result = std::pair<uint64_t, KVPair>(keyOffset, KVPair(std::span<uint8_t>(resultBuf, read_key.size()), Value(true, std::span<uint8_t>())));
             } else {
                 valBuf = new uint8_t[valLen];
-                printf("DEBUG: reading value of length %u at offset %lu\n",
-                       valLen, offset);
                 eof = readAtOffset(fd, valBuf, valLen, offset);
                 offset += valLen;
                 if (eof) {
@@ -150,13 +134,13 @@ std::optional<Value> SSTable::linearSearchKey(Key key, off64_t start_offset,
                            "size %u "
                            "at offset %lu\n",
                            valLen, offset - valLen);
-                    printf("ERROR:unexpected EOF while reading value\n");
                 } else {
-                    result = Value(false, std::span<uint8_t>(valBuf, valLen));
+                    uint8_t* resultBuf = new uint8_t[read_key.size()]();
+                    memcpy(resultBuf, read_key.data(), read_key.size());
+                    result = std::pair<uint64_t, KVPair>(keyOffset, KVPair(std::span<uint8_t>(resultBuf, read_key.size()), Value(false, std::span<uint8_t>(valBuf, valLen))));
                 }
             }
         } else if (cmp_result > 0) {
-            printf("WARN: went past boundary, result not found");
             done = true;
         } else {
             offset += valLen;
@@ -192,7 +176,6 @@ int32_t SSTable::generate(Memtable *memtable, const char *dir, int id) {
     while (const std::optional<const KVPair> result = cursor->getNext()) {
         try {
             file_offset = page_offset + offset;
-            printf("file offset: %lu, page offset: %lu, offset: %lu\n", file_offset, page_offset, offset);
             wrote_last_offset = false;
             const KVPair &kvpair = result.value();
             Key key = kvpair.getKey();
@@ -208,7 +191,6 @@ int32_t SSTable::generate(Memtable *memtable, const char *dir, int id) {
                 // skip bytes iff at page boundary and not contiguous
                 memcpy(pageBuf + offset, "\0\0\0\0", 4);
 
-                printf("INFO: flushing page %lu\n", page_offset);
                 retval = pwrite64(fd, pageBuf, SSTABLE_PAGE_SIZE, __off64_t(page_offset));
                 if (retval < 0) {
                     delete[](pageBuf);
@@ -254,12 +236,10 @@ int32_t SSTable::generate(Memtable *memtable, const char *dir, int id) {
                 //     throw_errno();
                 // }
             }
-            printf("Wrote offnum %d at offset %d\n", int(offnum), int(offset));
 
             offnum++;
             records_written++;
             offset = next_offset;
-            printf("Next offset was %d", int(next_offset));
         } catch (std::exception &e) {
             close(fd);
             delete[](pageBuf);
@@ -280,7 +260,6 @@ int32_t SSTable::generate(Memtable *memtable, const char *dir, int id) {
     }
     delete[] pageBuf;
     close(fd);
-    printf("Closed FD for SSTable\n");
     delete cursor;
     return records_written;
 }
@@ -345,7 +324,6 @@ std::optional<off64_t> SSTable::searchKeyChunkOffset(keel::Key key) {
     clo = compare_keys(key, klo);
     if (clo < 0) {
         klo.free();
-        printf("WARN: key was smaller than lowest\n");
         return std::optional<off64_t>();
     } else if (clo == 0) {
         klo.free();
@@ -357,7 +335,6 @@ std::optional<off64_t> SSTable::searchKeyChunkOffset(keel::Key key) {
     chi = compare_keys(key, khi);
     if (chi > 0) {
         khi.free();
-        printf("WARN: key was greater than highest\n");
         return std::optional<off64_t>();
     } else if (chi == 0) {
         khi.free();
@@ -368,7 +345,6 @@ std::optional<off64_t> SSTable::searchKeyChunkOffset(keel::Key key) {
     uint64_t imid, omid;
     keel::Key kmid;
     while (ilo < ihi) {
-        printf("ilo: %lu, ihi: %lu\n", ilo, ihi);
         imid = (ilo + ihi) / 2;
         omid = this->index.getOffsetAtIndex(imid);
         kmid = getKeyAtOffset(this->fd, omid);
@@ -401,16 +377,101 @@ std::optional<off64_t> SSTable::searchKeyChunkOffset(keel::Key key) {
 }
 
 std::optional<Value> SSTable::getOne(keel::Key key) {
-    printf("Binary searching index\n");
     std::optional<off64_t> binSearchResult = this->searchKeyChunkOffset(key);
     if (!binSearchResult.has_value()) {
-        printf("WARN: no result from binary search\n");
         return std::optional<Value>();
     }
-    printf("Found offset %lu in index\n", binSearchResult.value_or(0));
     off64_t offset = binSearchResult.value_or(
         0); // redundant, since it anyway will have a value
-    printf("Starting linear search...\n");
-    return linearSearchKey(key, offset, SSTABLE_SPINDEX_CHUNK_SIZE);
+    std::optional<std::pair<uint64_t, KVPair>> linResult = linearSearchKey(key, offset, SSTABLE_SPINDEX_CHUNK_SIZE, true);
+    if (linResult.has_value()) {
+        linResult->second.getKey().free();
+        return linResult->second.getValue();
+    } else {
+        return std::optional<Value>();
+    }
+}
+
+std::optional<SSTable::SSTCursor*> SSTable::getRange(keel::Key low, keel::Key hi) {
+    std::optional<off64_t> binSearchResult = this->searchKeyChunkOffset(low);
+    if (!binSearchResult.has_value()) {
+        return std::optional<SSTable::SSTCursor*>();
+    }
+    std::optional<std::pair<uint64_t, KVPair>> linResult = linearSearchKey(low, binSearchResult.value_or(0), SSTABLE_SPINDEX_CHUNK_SIZE+1, false);
+    if (!linResult.has_value()) {
+        return std::optional<SSTable::SSTCursor*>();
+    }
+    uint64_t startOffset = linResult->first;
+    linResult->second.free();
+    return new SSTCursor(this->fd, startOffset, hi);
+}
+
+std::optional<const KVPair> SSTable::SSTCursor::getNext() {
+    if (this->done) {
+        return std::optional<const KVPair>();
+    }
+    uint32_t keySize, valSize;
+    uint8_t *keyBuf, *valBuf;
+    bool eof;
+
+    this->keys_read++;
+    if (max_keys > 0 && this->keys_read >= max_keys) {
+        done = true;
+        return std::optional<const KVPair>();
+    }
+
+    read_key:
+    eof = readAtOffset(this->fd, reinterpret_cast<uint8_t*>(&keySize), 4, offset);
+    if (eof) {
+        done = true;
+        return std::optional<const KVPair>();
+    }
+
+    if (keySize == 0) {
+        offset = align(offset, SSTABLE_PAGE_SIZE);
+        goto read_key;
+    }
+
+    keyBuf = new uint8_t[keySize]();
+    eof = readAtOffset(this->fd, keyBuf, keySize, offset + 4);
+    if (eof) {
+        throw std::runtime_error("Unexpected EOF while reading key bytes\n");
+    }
+
+    Key curKey = Key(keyBuf, keySize);
+    if (this->upper_bound.size() > 0 && compare_keys(curKey, this->upper_bound) > 0) {
+        delete[] keyBuf;
+        done = true;
+        return std::optional<const KVPair>();
+    }
+
+    uint64_t valOffset = align(offset + 4 + keySize, 4);
+
+    eof = readAtOffset(this->fd, reinterpret_cast<uint8_t*>(&valSize), 4, valOffset);
+    if (eof) {
+        throw std::runtime_error("Unexpected EOF while reading val size\n");
+    }
+
+    if (valSize == 0) {
+        this->offset = align(valOffset + 4 + valSize, 4);
+        return KVPair(Key(keyBuf, keySize), Value(true, std::span<uint8_t>()));
+    }
+
+    valBuf = new uint8_t[valSize]();
+    eof = readAtOffset(this->fd, valBuf, valSize, valOffset + 4);
+    if (eof) {
+        throw std::runtime_error("Unexpected EOF while reading value bytes\n");
+    }
+
+    this->offset = align(valOffset + 4 + valSize, 4);
+    return KVPair(Key(keyBuf, keySize), Value(false, std::span<uint8_t>(valBuf, valSize)));
+}
+
+SSTable::SSTCursor::~SSTCursor() {
+    return;
+}
+
+SSTable::SSTCursor* SSTable::getAll() {
+    return new SSTable::SSTCursor(this->fd);
 }
 } // namespace keel

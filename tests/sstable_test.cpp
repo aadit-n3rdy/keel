@@ -1,5 +1,6 @@
 
 #include "catch2/catch_test_macros.hpp"
+#include "cursor.hpp"
 #include "memtable/skip_list.hpp"
 #include "sstable/sstable.hpp"
 #include "types.hpp"
@@ -9,7 +10,7 @@
 #include <random>
 #include <span>
 
-void genRandomSkipList(keel::SkipList *skipList, std::map<std::vector<uint8_t>, std::vector<uint8_t>> *sor, size_t n_elements) {
+void genRandomSkipList(keel::SkipList *skipList, std::map<std::vector<uint8_t>, std::vector<uint8_t>> *sor, std::vector<std::vector<uint8_t>>* keys, size_t n_elements) {
     std::independent_bits_engine<std::mt19937, CHAR_BIT, uint8_t> engine;
     for (size_t i = 0; i < n_elements; i++) {
         size_t keyLen = engine() % 20 + 10;
@@ -31,6 +32,12 @@ void genRandomSkipList(keel::SkipList *skipList, std::map<std::vector<uint8_t>, 
             std::vector<uint8_t>(value.value.begin(), value.value.end()));
         key.free();
         value.free();
+    }
+
+    if (keys != nullptr) {
+        for (auto it = sor->begin(); it != sor->end(); it++) {
+            keys->push_back(it->first);
+        }
     }
 }
 
@@ -56,7 +63,7 @@ TEST_CASE("sstable single entry serialize and deserialize test") {
     val.free();
 }
 
-TEST_CASE("sstable serialize and deserialize test") {
+TEST_CASE("sstable getOne test") {
     keel::SkipList skipList;
     std::map<std::vector<uint8_t>, std::vector<uint8_t>> sor;
     const int N_ELEMENTS = 10240;
@@ -64,7 +71,7 @@ TEST_CASE("sstable serialize and deserialize test") {
     std::filesystem::remove("./sstable_123.keelsst");
     std::filesystem::remove("./sstable_123.keelspindex");
 
-    genRandomSkipList(&skipList, &sor, N_ELEMENTS);
+    genRandomSkipList(&skipList, &sor, nullptr, N_ELEMENTS);
 
     printf("INFO: generated skip list of %d elements\n", N_ELEMENTS);
 
@@ -99,4 +106,67 @@ TEST_CASE("sstable serialize and deserialize test") {
     }
 
     printf("INFO: all keys matched against SOR\n");
+}
+
+TEST_CASE("sstable getRange test") {
+    keel::SkipList skipList;
+    std::map<std::vector<uint8_t>, std::vector<uint8_t>> sor;
+    const int N_ELEMENTS = 50;
+    const int RANGE_TEST_ITERATIONS = 1000;
+    std::vector<std::vector<uint8_t>> keys;
+
+    std::filesystem::remove("./sstable_1234.keelsst");
+    std::filesystem::remove("./sstable_1234.keelspindex");
+
+    genRandomSkipList(&skipList, &sor, &keys, N_ELEMENTS);
+
+    printf("INFO: generated skip list of %d elements\n", N_ELEMENTS);
+
+    int32_t records_written = keel::SSTable::generate( &skipList, "./", 1234);
+    REQUIRE(records_written == N_ELEMENTS);
+
+    printf("INFO: Wrote SSTable and Sparse Index files\n");
+
+    keel::SSTable sstable("./", 1234);
+
+    printf("INFO: Instantiated SSTable\n");
+
+    for (int i = 0; i < RANGE_TEST_ITERATIONS; i++) {
+        uint64_t lo = uint64_t(rand() % N_ELEMENTS);
+        uint64_t hi = uint64_t(rand() % N_ELEMENTS);
+        if (keel::compare_keys(keys[uint64_t(lo)], keys[uint64_t(hi)]) > 0) {
+            uint64_t tmp = lo;
+            lo = hi;
+            hi = tmp;
+        }
+        auto sorCur = sor.lower_bound(keys[lo]);
+        auto sorEnd = sor.upper_bound(keys[hi]);
+
+        keel::SSTable::SSTCursor* cursor = sstable.getRange(keys[lo], keys[hi]).value_or(nullptr);
+        REQUIRE(cursor != nullptr);
+        while (sorCur != sorEnd) {
+            std::optional<keel::KVPair> result = cursor->getNext();
+            REQUIRE(result.has_value());
+            keel::KVPair kvpair = result.value();
+            keel::Key key = kvpair.getKey();
+            keel::Value val = kvpair.getValue();
+
+            REQUIRE(keel::compare_keys(key, sorCur->first) == 0);
+            REQUIRE((!val.deleted));
+
+            std::span refValData(sorCur->second.data(), sorCur->second.size());
+            REQUIRE(keel::compare_keys(val.value, refValData) == 0);
+
+            printf("TEST: cmp done\n");
+
+            key.free();
+            val.free();
+
+            sorCur++;
+        }
+
+        printf("TEST: QUERY %d validated\n", int(i));
+
+        delete cursor;
+    }
 }

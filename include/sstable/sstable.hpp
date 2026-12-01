@@ -12,6 +12,7 @@ namespace keel {
     class SSTable {
     private:
         int fd;
+        uint64_t findClosestOffset(keel::Key key);
     public:
         SSTable(const char* dir, int id);
         std::optional<Value> searchKey(Key key, off_t start_offset, size_t max_keys); // NOLINT
@@ -20,27 +21,30 @@ namespace keel {
 
         SparseIndex index;
 
-        class SSTCursor: public SkippableCursor<keel::KVPair> {
+        class SSTCursor: public Cursor<keel::KVPair> {
         private:
-            keel::Key upper_bound;
-            size_t max_keys;
+            uint64_t offset = 0;
+            keel::Key upper_bound = keel::Key();
+            size_t max_keys = 0;
+            uint64_t keys_read = 0;
+            int fd = 0;
+            bool done = false;
         public:
-            SSTCursor() = delete;
-            bool skipNext() override;
-            std::optional<KVPair> getLast() override;
+            inline SSTCursor(int p_fd, uint64_t startOffset, size_t max_keys_p) : offset(startOffset), max_keys(max_keys_p), fd(p_fd)  {}
+            inline SSTCursor(int p_fd, uint64_t startOffset, keel::Key upper_bound_key) : offset(startOffset), upper_bound(upper_bound_key), fd(p_fd) {}
+            inline SSTCursor(int p_fd): fd(p_fd) {}
             std::optional<const keel::KVPair> getNext() override;
             ~SSTCursor();
         };
 
         std::optional<Value> getOne(keel::Key key);
-        SSTCursor* getRange(keel::Key low, keel::Key high);
+        std::optional<SSTCursor*> getRange(keel::Key low, keel::Key high);
         SSTCursor* getAll();
 
-        std::optional<Value> linearSearchKey(Key key, off64_t start_offset, size_t max_keys);
+        std::optional<std::pair<uint64_t, KVPair>> linearSearchKey(Key key, off64_t start_offset, size_t max_keys, bool exact);
 
         static bool readAtOffset(int fd, uint8_t* buf, uint64_t n_bytes, uint64_t offset);
 
         std::optional<off64_t> searchKeyChunkOffset(keel::Key key); //binary search the sparse index and then linear search, to find the offset for given key.
-
     };
 }
