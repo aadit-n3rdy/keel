@@ -147,7 +147,7 @@ std::optional<std::pair<uint64_t, KVPair>> SSTable::linearSearchKey(Key key, off
             offset = align(offset, 4);
         }
     }
-    if (keys == max_keys) {
+    if (keys == max_keys && !result.has_value()) {
         printf("WARN: exceeded max keys search limit in linear search\n");
     }
     return result;
@@ -313,7 +313,21 @@ keel::Value getValueAtKeyOffset(int fd, uint64_t offset) {
 }
 
 std::optional<off64_t> SSTable::searchKeyChunkOffset(keel::Key key) {
-    // returns the highest offset less than or equal to this key's length
+    return searchKeyChunkOffset(key, false);
+}
+
+
+std::optional<off64_t> SSTable::searchKeyChunkOffset(keel::Key key, bool allowHigher) {
+    // returns the highest offset less than or equal to this key
+    // if allowHigher is true, if the key is smaller than the smallest key in this SSTable, return the first key
+    if (allowHigher) {
+        keel::Key lowerBound = getKeyAtOffset(this->fd, 0);
+        int cmp_result = compare_keys(key, lowerBound);
+        lowerBound.free();
+        if (cmp_result <= 0) {
+            return 0;
+        }
+    }
     uint64_t ilo = 0,
              ihi = this->index.getNumEntries() - 1; // index low, and index high
     uint64_t olo = this->index.getOffsetAtIndex(0),
@@ -376,6 +390,21 @@ std::optional<off64_t> SSTable::searchKeyChunkOffset(keel::Key key) {
     return this->index.getOffsetAtIndex(ilo);
 }
 
+keel::Key SSTable::getFirstKey() {
+    uint32_t keySize;
+    bool eof = readAtOffset(this->fd, reinterpret_cast<uint8_t*>(&keySize), 4, 0);
+    if (eof) {
+        throw std::runtime_error("unexpected EOF while reading key length at offset 0");
+    }
+    uint8_t* keyData = new uint8_t[keySize]();
+    eof = readAtOffset(this->fd, keyData, keySize, 4);
+    if (eof) {
+        delete[] keyData;
+        throw std::runtime_error("unexpected EOF while reading key data at offset 0");
+    }
+    return Key(keyData, keySize);
+}
+
 std::optional<Value> SSTable::getOne(keel::Key key) {
     std::optional<off64_t> binSearchResult = this->searchKeyChunkOffset(key);
     if (!binSearchResult.has_value()) {
@@ -393,7 +422,7 @@ std::optional<Value> SSTable::getOne(keel::Key key) {
 }
 
 std::optional<SSTable::SSTCursor*> SSTable::getRange(keel::Key low, keel::Key hi) {
-    std::optional<off64_t> binSearchResult = this->searchKeyChunkOffset(low);
+    std::optional<off64_t> binSearchResult = this->searchKeyChunkOffset(low, true);
     if (!binSearchResult.has_value()) {
         return std::optional<SSTable::SSTCursor*>();
     }

@@ -161,8 +161,12 @@ if(KEEL_ENABLE_TESTS)
     add_executable(sstable_tests
         tests/sstable_test.cpp
     )
+    
+    add_executable(level_tests
+        tests/level_test.cpp
+    )
 
-    set(KEEL_TESTS "keel_tests" "skip_list_tests" "wal_tests" "sstable_tests")
+    set(KEEL_TESTS "keel_tests" "level_tests" "skip_list_tests" "wal_tests" "sstable_tests")
 
     foreach(test IN LISTS KEEL_TESTS)
         target_link_libraries(${test}

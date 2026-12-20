@@ -111,7 +111,7 @@ TEST_CASE("sstable getOne test") {
 TEST_CASE("sstable getRange test") {
     keel::SkipList skipList;
     std::map<std::vector<uint8_t>, std::vector<uint8_t>> sor;
-    const int N_ELEMENTS = 50;
+    const int N_ELEMENTS = 1000;
     const int RANGE_TEST_ITERATIONS = 1000;
     std::vector<std::vector<uint8_t>> keys;
 

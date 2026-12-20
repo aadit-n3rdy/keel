@@ -1,6 +1,5 @@
 #pragma once
 
-
 #include "sparse_index.hpp"
 
 #include "cursor.hpp"
@@ -37,6 +36,7 @@ namespace keel {
             ~SSTCursor();
         };
 
+        keel::Key getFirstKey(); // returns the first key in the table, heap allocated with new[]. does not hold a lock on the table.
         std::optional<Value> getOne(keel::Key key);
         std::optional<SSTCursor*> getRange(keel::Key low, keel::Key high);
         SSTCursor* getAll();
@@ -45,6 +45,8 @@ namespace keel {
 
         static bool readAtOffset(int fd, uint8_t* buf, uint64_t n_bytes, uint64_t offset);
 
+        std::optional<off64_t> searchKeyChunkOffset(keel::Key key, bool allowHigher); //binary search the sparse index and then linear search, to find the offset for given key.
         std::optional<off64_t> searchKeyChunkOffset(keel::Key key); //binary search the sparse index and then linear search, to find the offset for given key.
+
     };
 }
