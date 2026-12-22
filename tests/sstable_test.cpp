@@ -61,6 +61,9 @@ TEST_CASE("sstable single entry serialize and deserialize test") {
     REQUIRE((!val.deleted));
     REQUIRE(std::equal(val.value.begin(), val.value.end(), value.begin(), value.end()));
     val.free();
+
+    std::filesystem::remove("./sstable_1.keelsst");
+    std::filesystem::remove("./sstable_1.keelspindex");
 }
 
 TEST_CASE("sstable getOne test") {
@@ -106,6 +109,8 @@ TEST_CASE("sstable getOne test") {
     }
 
     printf("INFO: all keys matched against SOR\n");
+    std::filesystem::remove("./sstable_123.keelsst");
+    std::filesystem::remove("./sstable_123.keelspindex");
 }
 
 TEST_CASE("sstable getRange test") {
@@ -169,4 +174,6 @@ TEST_CASE("sstable getRange test") {
 
         delete cursor;
     }
+    std::filesystem::remove("./sstable_1234.keelsst");
+    std::filesystem::remove("./sstable_1234.keelspindex");
 }

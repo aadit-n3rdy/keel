@@ -96,6 +96,7 @@ add_library(keel_core STATIC
     src/memtable/memtable.cpp
     src/wal.cpp
     src/sstable/sstable.cpp
+    src/sstable/sstable_writer.cpp
     src/sstable/sparse_index.cpp
     src/sstable/level.cpp
 )

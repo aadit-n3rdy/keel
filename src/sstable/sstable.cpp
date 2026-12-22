@@ -3,6 +3,7 @@
 #include "constants.hpp"
 #include "cursor.hpp"
 #include "sstable/sparse_index.hpp"
+#include "sstable/sstable_writer.hpp"
 #include "types.hpp"
 #include "util.hpp"
 
@@ -55,11 +56,11 @@ bool SSTable::readAtOffset(int fd, uint8_t *buf, uint64_t n_bytes,
 }
 
 uint64_t align(uint64_t x, uint64_t boundary) {
-    return x + (boundary - (x % boundary));
+    return (x % boundary != 0) ? x + (boundary - (x % boundary)) : x;
 }
 
 uint32_t align(uint32_t x, uint32_t boundary) {
-    return x + (boundary - (x % boundary));
+    return (x % boundary != 0) ? x + (boundary - (x % boundary)) : x;
 }
 
 std::optional<std::pair<uint64_t, KVPair>> SSTable::linearSearchKey(Key key, off64_t start_offset,
@@ -154,115 +155,19 @@ std::optional<std::pair<uint64_t, KVPair>> SSTable::linearSearchKey(Key key, off
 }
 
 int32_t SSTable::generate(Memtable *memtable, const char *dir, int id) {
-    // TODO: error handling
-    std::string fname = get_fname(dir, id, false);
-    int records_written = 0;
+    SSTableWriter writer(dir, id);
     Cursor<const KVPair> *cursor = memtable->getAll();
-
-    int fd = open64(fname.c_str(), O_CREAT | O_WRONLY | O_DIRECT, 0644);
-
-    uint8_t *pageBuf = new uint8_t[SSTABLE_PAGE_SIZE];
-
-    uint64_t page_offset = 0;
-    uint64_t offset = 0;
-    bool wrote_last_offset = false;
-    uint64_t offnum = 0;
-    uint64_t file_offset = page_offset + offset;
-
-    SparseIndex::Generator spgen(dir, id);
-
-    ssize_t retval;
-
-    while (const std::optional<const KVPair> result = cursor->getNext()) {
-        try {
-            file_offset = page_offset + offset;
-            wrote_last_offset = false;
-            const KVPair &kvpair = result.value();
-            Key key = kvpair.getKey();
-            Value value = kvpair.getValue();
-            uint64_t key_size = 4 + key.size();
-            key_size = align(key_size, 4);
-            uint64_t value_size = 4 + (value.deleted ? 0 : value.value.size());
-            value_size = align(value_size, 4);
-
-            uint64_t next_offset = (offset + key_size + value_size);
-
-            if (next_offset >= SSTABLE_PAGE_SIZE) {
-                // skip bytes iff at page boundary and not contiguous
-                memcpy(pageBuf + offset, "\0\0\0\0", 4);
-
-                retval = pwrite64(fd, pageBuf, SSTABLE_PAGE_SIZE, __off64_t(page_offset));
-                if (retval < 0) {
-                    delete[](pageBuf);
-                    throw_errno();
-                }
-
-                offset = 0;
-                page_offset += SSTABLE_PAGE_SIZE;
-                file_offset = page_offset + offset;
-                next_offset = offset + key_size + value_size;
-            }
-            uint64_t key_offset = offset;
-            uint64_t value_offset =
-                offset + key_size; // key_size includes alignment bytes
-            if (offnum % SSTABLE_SPINDEX_CHUNK_SIZE == 0) {
-                spgen.append_offset(file_offset);
-                wrote_last_offset = true;
-            }
-            uint32_t sizebuf = uint32_t(key.size());
-            // retval = pwrite64(fd, &sizebuf, 4, __off64_t(key_offset));
-            memcpy(pageBuf + key_offset, &sizebuf, 4);
-            // if (retval < 0) {
-            //     throw_errno();
-            // }
-            // retval =
-            //     pwrite64(fd, key.data(), key.size(), __off64_t(key_offset + 4));
-            memcpy(pageBuf + key_offset + 4, key.data(), key.size());
-            // if (retval < 0) {
-            //     throw_errno();
-            // }
-
-            sizebuf = (value.deleted) ? 0 : uint32_t(value.value.size());
-            // retval = pwrite64(fd, &sizebuf, 4, __off64_t(value_offset));
-            memcpy(pageBuf + value_offset, &sizebuf, 4);
-            // if (retval < 0) {
-            //     throw_errno();
-            // }
-            if (!value.deleted) {
-                // retval = pwrite64(fd, value.value.data(), value.value.size(),
-                //                   __off64_t(value_offset + 4));
-                memcpy(pageBuf + value_offset + 4, value.value.data(), value.value.size());
-                // if (retval < 0) {
-                //     throw_errno();
-                // }
-            }
-
-            offnum++;
-            records_written++;
-            offset = next_offset;
-        } catch (std::exception &e) {
-            close(fd);
-            delete[](pageBuf);
-            throw e;
-        }
+    std::optional<KVPair> next = cursor->getNext();
+    while (next.has_value()) {
+        KVPair cur = next.value();
+        next = cursor->getNext();
+        writer.writeRecord(cur);
     }
-    if (!wrote_last_offset) {
-        spgen.append_offset(file_offset);
-    }
-    if (offset + 4 < SSTABLE_PAGE_SIZE) {
-        memcpy(pageBuf + offset, "\0\0\0\0", 4); // to ensure that search does not read this as a key size
-        retval =
-            pwrite64(fd, pageBuf, SSTABLE_PAGE_SIZE, __off64_t(page_offset));
-        if (retval < 0) {
-            delete[] pageBuf;
-            throw_errno();
-        }
-    }
-    delete[] pageBuf;
-    close(fd);
+    writer.finish();
     delete cursor;
-    return records_written;
-}
+    int result = writer.getRecordsWritten();
+    return result;
+ }
 
 keel::Key getKeyAtOffset(int fd, uint64_t offset) {
     uint32_t keySize;
